@@ -33,25 +33,69 @@ command -v kubectl >/dev/null && source <(kubectl completion zsh)
 bindkey -v
 KEYTIMEOUT=1
 bindkey -M viins '^?' backward-delete-char '^H' backward-delete-char
+# Emacs-style line ends in insert mode (Rex prefix is C-a, so press C-a twice)
+bindkey -M viins '^A' beginning-of-line '^E' end-of-line
 _vi_cursor() { [[ $KEYMAP == vicmd ]] && printf '\e[2 q' || printf '\e[6 q'; }
 zle-keymap-select() { _vi_cursor; }
 zle-line-init() { _vi_cursor; }
 zle -N zle-keymap-select
 zle -N zle-line-init
 
-# Prompt: robbyrussell look, with git branch and dirty marker
+# Prompt: robbyrussell look, with git branch and dirty marker.
+# The branch is read synchronously (cheap); the dirty check runs git status in
+# the background and redraws the prompt when it finishes, so a large repo never
+# blocks the prompt. The last dirty state is kept while in the same repo so the
+# marker doesn't flicker on every prompt.
 setopt prompt_subst
-_git_prompt_info() {
-  local ref
-  ref=$(git symbolic-ref --short HEAD 2>/dev/null || git rev-parse --short HEAD 2>/dev/null) || return
-  ref=${ref//\%/%%}
-  if [[ -n $(git status --porcelain --ignore-submodules=dirty 2>/dev/null | head -n 1) ]]; then
-    echo "%B%F{blue}git:(%F{red}${ref}%F{blue}) %F{yellow}✗%f%b "
-  else
-    echo "%B%F{blue}git:(%F{red}${ref}%F{blue})%f%b "
+typeset -g _gp_ref= _gp_top= _gp_dirty= _gp_fd= _gp_info=
+
+_gp_render() {
+  if [[ -z $_gp_ref ]]; then
+    _gp_info=
+    return
   fi
+  local mark=
+  [[ -n $_gp_dirty ]] && mark=' %F{yellow}✗'
+  _gp_info="%B%F{blue}git:(%F{red}${_gp_ref//\%/%%}%F{blue})${mark}%f%b "
 }
-PROMPT='%B%(?:%F{green}:%F{red})➜  %F{cyan}%c%f%b $(_git_prompt_info)'
+
+_gp_async_done() {
+  local fd=$1 out=
+  [[ -z $2 ]] && read -r -u $fd out
+  zle -F $fd
+  exec {fd}<&-
+  _gp_fd=
+  [[ -n $out ]] && _gp_dirty=1 || _gp_dirty=
+  _gp_render
+  zle && zle reset-prompt
+}
+
+_gp_precmd() {
+  if [[ -n $_gp_fd ]]; then
+    zle -F $_gp_fd 2>/dev/null
+    exec {_gp_fd}<&-
+    _gp_fd=
+  fi
+
+  local top
+  top=$(git rev-parse --show-toplevel 2>/dev/null)
+  if [[ -z $top ]]; then
+    _gp_ref= _gp_top= _gp_dirty=
+    _gp_render
+    return
+  fi
+  _gp_ref=$(git symbolic-ref --short HEAD 2>/dev/null || git rev-parse --short HEAD 2>/dev/null)
+  [[ $top != $_gp_top ]] && _gp_dirty=
+  _gp_top=$top
+  _gp_render
+
+  exec {_gp_fd}< <(git status --porcelain --ignore-submodules=dirty 2>/dev/null | head -n 1)
+  zle -F $_gp_fd _gp_async_done
+}
+
+autoload -Uz add-zsh-hook
+add-zsh-hook precmd _gp_precmd
+PROMPT='%B%(?:%F{green}:%F{red})➜  %F{cyan}%c%f%b ${_gp_info}'
 
 source $(brew --prefix)/Cellar/fzf/$(fzf --version | cut -d ' ' -f 1)/shell/key-bindings.zsh
 
